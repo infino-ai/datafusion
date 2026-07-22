@@ -43,6 +43,7 @@ impl AggregateHashTable<SingleMarker> {
             output_schema,
             batch_size,
             agg.filter_expr.iter().cloned().collect(),
+            /* dictionary_group_fast_path = */ false,
         )
     }
 

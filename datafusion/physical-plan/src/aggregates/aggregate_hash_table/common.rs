@@ -27,6 +27,7 @@ use datafusion_expr::{EmitTo, GroupsAccumulator};
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
 
 use crate::PhysicalExpr;
+use crate::aggregates::group_values::dictionary_fast_path::maybe_dictionary_fast_path;
 use crate::aggregates::group_values::{GroupByMetrics, GroupValues, new_group_values};
 use crate::aggregates::grouped_hash_stream::create_group_accumulator;
 use crate::aggregates::order::GroupOrdering;
@@ -93,12 +94,17 @@ pub(in crate::aggregates) struct AggregateHashTable<AggrMode> {
 
 /// Methods shared by all aggregate hash table modes.
 impl<AggrMode> AggregateHashTable<AggrMode> {
+    /// `dictionary_group_fast_path` enables per-batch interning of dictionary
+    /// group keys by their distinct entries. Only the partial stage opts in:
+    /// its input arrives dictionary-encoded from the scan, while later stages
+    /// consume re-grouped intermediate batches.
     pub(super) fn new_with_filters(
         agg: &AggregateExec,
         partition: usize,
         output_schema: SchemaRef,
         batch_size: usize,
         filters: Vec<Option<Arc<dyn PhysicalExpr>>>,
+        dictionary_group_fast_path: bool,
     ) -> Result<Self> {
         if batch_size == 0 {
             return internal_err!("AggregateHashTable requires config batch_size >= 1");
@@ -127,7 +133,11 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
             .collect::<Result<_>>()?;
 
         let group_schema = agg.group_by.group_schema(&input_schema)?;
-        let group_values = new_group_values(group_schema, &GroupOrdering::None)?;
+        let mut group_values =
+            new_group_values(Arc::clone(&group_schema), &GroupOrdering::None)?;
+        if dictionary_group_fast_path {
+            group_values = maybe_dictionary_fast_path(&group_schema, group_values);
+        }
 
         Ok(Self {
             group_by_metrics: GroupByMetrics::new(&agg.metrics, partition),

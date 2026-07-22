@@ -43,6 +43,7 @@ impl AggregateHashTable<FinalMarker> {
             output_schema,
             batch_size,
             vec![None; agg.aggr_expr.len()],
+            /* dictionary_group_fast_path = */ false,
         )
     }
 

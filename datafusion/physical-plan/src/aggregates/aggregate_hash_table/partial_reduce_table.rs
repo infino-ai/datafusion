@@ -37,6 +37,7 @@ impl AggregateHashTable<PartialReduceMarker> {
             output_schema,
             batch_size,
             vec![None; agg.aggr_expr.len()],
+            /* dictionary_group_fast_path = */ false,
         )
     }
 

@@ -28,6 +28,7 @@ use datafusion_common::Result;
 
 use datafusion_expr::EmitTo;
 
+pub mod dictionary_fast_path;
 pub mod multi_group_by;
 
 mod row;
