@@ -20,6 +20,10 @@
 //! `emit(EmitTo::All)`. The `Box<dyn GroupValues>` returned by
 //! `new_group_values` is constructed in the setup closure of
 //! `iter_batched_ref` and is not included in the timing.
+//!
+//! Every case runs twice: once against the plain per-row implementation and
+//! once wrapped in the partial-stage dictionary fast path (`*_fastpath`
+//! labels), so the two intern strategies can be compared per cardinality.
 
 use arrow::array::{ArrayRef, DictionaryArray, PrimitiveArray, StringArray};
 use arrow::buffer::{Buffer, NullBuffer};
@@ -28,7 +32,8 @@ use criterion::{
     BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
 };
 use datafusion_expr::EmitTo;
-use datafusion_physical_plan::aggregates::group_values::new_group_values;
+use datafusion_physical_plan::aggregates::group_values::dictionary_fast_path::maybe_dictionary_fast_path;
+use datafusion_physical_plan::aggregates::group_values::{GroupValues, new_group_values};
 use datafusion_physical_plan::aggregates::order::GroupOrdering;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -46,6 +51,17 @@ fn dict_schema() -> SchemaRef {
     let dict_ty =
         DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
     Arc::new(Schema::new(vec![Field::new("g", dict_ty, true)]))
+}
+
+/// Builds the `GroupValues` under test, optionally wrapped in the
+/// partial-stage dictionary fast path.
+fn build_group_values(schema: &SchemaRef, fast_path: bool) -> Box<dyn GroupValues> {
+    let gv = new_group_values(schema.clone(), &GroupOrdering::None).unwrap();
+    if fast_path {
+        maybe_dictionary_fast_path(schema, gv)
+    } else {
+        gv
+    }
 }
 
 /// Build a `Dictionary<Int32, Utf8>` column.
@@ -100,26 +116,29 @@ fn bench_intern_emit(c: &mut Criterion) {
         for cardinality in cards {
             let array = make_dict(size, cardinality, null_density, SEED);
             group.throughput(Throughput::Elements(size as u64));
-            group.bench_function(
-                bench_id("intern_emit", size, cardinality, null_density),
-                |b| {
-                    b.iter_batched_ref(
-                        || {
-                            (
-                                new_group_values(schema.clone(), &GroupOrdering::None)
-                                    .unwrap(),
-                                Vec::<usize>::with_capacity(size),
-                            )
-                        },
-                        |(gv, groups)| {
-                            gv.intern(std::slice::from_ref(&array), groups).unwrap();
-                            black_box(&*groups);
-                            black_box(gv.emit(EmitTo::All).unwrap());
-                        },
-                        BatchSize::SmallInput,
-                    );
-                },
-            );
+            for (label, fast_path) in
+                [("intern_emit", false), ("intern_emit_fastpath", true)]
+            {
+                group.bench_function(
+                    bench_id(label, size, cardinality, null_density),
+                    |b| {
+                        b.iter_batched_ref(
+                            || {
+                                (
+                                    build_group_values(&schema, fast_path),
+                                    Vec::<usize>::with_capacity(size),
+                                )
+                            },
+                            |(gv, groups)| {
+                                gv.intern(std::slice::from_ref(&array), groups).unwrap();
+                                black_box(&*groups);
+                                black_box(gv.emit(EmitTo::All).unwrap());
+                            },
+                            BatchSize::SmallInput,
+                        );
+                    },
+                );
+            }
         }
     }
     group.finish();
@@ -145,28 +164,32 @@ fn bench_repeated_intern_emit(c: &mut Criterion) {
                 })
                 .collect();
             group.throughput(Throughput::Elements((size * N_BATCHES) as u64));
-            group.bench_function(
-                bench_id("repeated_intern_emit", size, cardinality, null_density),
-                |b| {
-                    b.iter_batched_ref(
-                        || {
-                            (
-                                new_group_values(schema.clone(), &GroupOrdering::None)
-                                    .unwrap(),
-                                Vec::<usize>::with_capacity(size),
-                            )
-                        },
-                        |(gv, groups)| {
-                            for arr in &batches {
-                                gv.intern(std::slice::from_ref(arr), groups).unwrap();
-                                black_box(&*groups);
-                            }
-                            black_box(gv.emit(EmitTo::All).unwrap());
-                        },
-                        BatchSize::SmallInput,
-                    );
-                },
-            );
+            for (label, fast_path) in [
+                ("repeated_intern_emit", false),
+                ("repeated_intern_emit_fastpath", true),
+            ] {
+                group.bench_function(
+                    bench_id(label, size, cardinality, null_density),
+                    |b| {
+                        b.iter_batched_ref(
+                            || {
+                                (
+                                    build_group_values(&schema, fast_path),
+                                    Vec::<usize>::with_capacity(size),
+                                )
+                            },
+                            |(gv, groups)| {
+                                for arr in &batches {
+                                    gv.intern(std::slice::from_ref(arr), groups).unwrap();
+                                    black_box(&*groups);
+                                }
+                                black_box(gv.emit(EmitTo::All).unwrap());
+                            },
+                            BatchSize::SmallInput,
+                        );
+                    },
+                );
+            }
         }
     }
     group.finish();
