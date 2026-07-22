@@ -3009,43 +3009,43 @@ async fn test_count_wildcard_on_sort() -> Result<()> {
 
     assert_snapshot!(
         pretty_format_batches(&sql_results).unwrap(),
-        @r"
-    +---------------+-------------------------------------------------------------------------------------+
-    | plan_type     | plan                                                                                |
-    +---------------+-------------------------------------------------------------------------------------+
-    | logical_plan  | Sort: count(*) ASC NULLS LAST                                                       |
-    |               |   Projection: t1.b, count(Int64(1)) AS count(*)                                     |
-    |               |     Aggregate: groupBy=[[t1.b]], aggr=[[count(Int64(1))]]                           |
-    |               |       TableScan: t1 projection=[b]                                                  |
-    | physical_plan | SortPreservingMergeExec: [count(*)@1 ASC NULLS LAST]                                |
-    |               |   ProjectionExec: expr=[b@0 as b, count(Int64(1))@1 as count(*)]                    |
-    |               |     SortExec: expr=[count(Int64(1))@1 ASC NULLS LAST], preserve_partitioning=[true] |
-    |               |       AggregateExec: mode=FinalPartitioned, gby=[b@0 as b], aggr=[count(Int64(1))]  |
-    |               |         RepartitionExec: partitioning=Hash([b@0], 4), input_partitions=1            |
-    |               |           AggregateExec: mode=Partial, gby=[b@0 as b], aggr=[count(Int64(1))]       |
-    |               |             DataSourceExec: partitions=1, partition_sizes=[1]                       |
-    |               |                                                                                     |
-    +---------------+-------------------------------------------------------------------------------------+
+        @"
+    +---------------+--------------------------------------------------------------------------------------------------------+
+    | plan_type     | plan                                                                                                   |
+    +---------------+--------------------------------------------------------------------------------------------------------+
+    | logical_plan  | Sort: count(*) ASC NULLS LAST                                                                          |
+    |               |   Projection: t1.b, count(Int64(1)) AS count(*)                                                        |
+    |               |     Aggregate: groupBy=[[t1.b]], aggr=[[count(Int64(1))]]                                              |
+    |               |       TableScan: t1 projection=[b]                                                                     |
+    | physical_plan | SortPreservingMergeExec: [count(*)@1 ASC NULLS LAST]                                                   |
+    |               |   ProjectionExec: expr=[b@0 as b, count(Int64(1))@1 as count(*)]                                       |
+    |               |     SortExec: expr=[count(Int64(1))@1 ASC NULLS LAST], preserve_partitioning=[true]                    |
+    |               |       AggregateExec: mode=FinalPartitioned, gby=[b@0 as b], aggr=[count(Int64(1))]                     |
+    |               |         RepartitionExec: partitioning=Hash([b@0], 4), input_partitions=1, max_aggr_partition_factor=16 |
+    |               |           AggregateExec: mode=Partial, gby=[b@0 as b], aggr=[count(Int64(1))]                          |
+    |               |             DataSourceExec: partitions=1, partition_sizes=[1]                                          |
+    |               |                                                                                                        |
+    +---------------+--------------------------------------------------------------------------------------------------------+
     "
     );
 
     assert_snapshot!(
         pretty_format_batches(&df_results).unwrap(),
-        @r"
-    +---------------+---------------------------------------------------------------------------------------+
-    | plan_type     | plan                                                                                  |
-    +---------------+---------------------------------------------------------------------------------------+
-    | logical_plan  | Sort: count(*) AS count(*) ASC NULLS LAST                                             |
-    |               |   Aggregate: groupBy=[[t1.b]], aggr=[[count(Int64(1)) AS count(*)]]                   |
-    |               |     TableScan: t1 projection=[b]                                                      |
-    | physical_plan | SortPreservingMergeExec: [count(*)@1 ASC NULLS LAST]                                  |
-    |               |   SortExec: expr=[count(*)@1 ASC NULLS LAST], preserve_partitioning=[true]            |
-    |               |     AggregateExec: mode=FinalPartitioned, gby=[b@0 as b], aggr=[count(1) as count(*)] |
-    |               |       RepartitionExec: partitioning=Hash([b@0], 4), input_partitions=1                |
-    |               |         AggregateExec: mode=Partial, gby=[b@0 as b], aggr=[count(1) as count(*)]      |
-    |               |           DataSourceExec: partitions=1, partition_sizes=[1]                           |
-    |               |                                                                                       |
-    +---------------+---------------------------------------------------------------------------------------+
+        @"
+    +---------------+------------------------------------------------------------------------------------------------------+
+    | plan_type     | plan                                                                                                 |
+    +---------------+------------------------------------------------------------------------------------------------------+
+    | logical_plan  | Sort: count(*) AS count(*) ASC NULLS LAST                                                            |
+    |               |   Aggregate: groupBy=[[t1.b]], aggr=[[count(Int64(1)) AS count(*)]]                                  |
+    |               |     TableScan: t1 projection=[b]                                                                     |
+    | physical_plan | SortPreservingMergeExec: [count(*)@1 ASC NULLS LAST]                                                 |
+    |               |   SortExec: expr=[count(*)@1 ASC NULLS LAST], preserve_partitioning=[true]                           |
+    |               |     AggregateExec: mode=FinalPartitioned, gby=[b@0 as b], aggr=[count(1) as count(*)]                |
+    |               |       RepartitionExec: partitioning=Hash([b@0], 4), input_partitions=1, max_aggr_partition_factor=16 |
+    |               |         AggregateExec: mode=Partial, gby=[b@0 as b], aggr=[count(1) as count(*)]                     |
+    |               |           DataSourceExec: partitions=1, partition_sizes=[1]                                          |
+    |               |                                                                                                      |
+    +---------------+------------------------------------------------------------------------------------------------------+
     "
     );
     Ok(())
@@ -3441,7 +3441,7 @@ async fn test_count_wildcard_on_where_scalar_subquery() -> Result<()> {
 
     assert_snapshot!(
         pretty_format_batches(&sql_results).unwrap(),
-        @r"
+        @"
     +---------------+--------------------------------------------------------------------------------------------------------------------------+
     | plan_type     | plan                                                                                                                     |
     +---------------+--------------------------------------------------------------------------------------------------------------------------+
@@ -3460,7 +3460,7 @@ async fn test_count_wildcard_on_where_scalar_subquery() -> Result<()> {
     |               |       CoalescePartitionsExec                                                                                             |
     |               |         ProjectionExec: expr=[count(Int64(1))@1 as count(*), a@0 as a, true as __always_true]                            |
     |               |           AggregateExec: mode=FinalPartitioned, gby=[a@0 as a], aggr=[count(Int64(1))]                                   |
-    |               |             RepartitionExec: partitioning=Hash([a@0], 4), input_partitions=1                                             |
+    |               |             RepartitionExec: partitioning=Hash([a@0], 4), input_partitions=1, max_aggr_partition_factor=16               |
     |               |               AggregateExec: mode=Partial, gby=[a@0 as a], aggr=[count(Int64(1))]                                        |
     |               |                 DataSourceExec: partitions=1, partition_sizes=[1]                                                        |
     |               |       DataSourceExec: partitions=1, partition_sizes=[1]                                                                  |
@@ -3496,7 +3496,7 @@ async fn test_count_wildcard_on_where_scalar_subquery() -> Result<()> {
 
     assert_snapshot!(
         pretty_format_batches(&df_results).unwrap(),
-        @r"
+        @"
     +---------------+--------------------------------------------------------------------------------------------------------------------------+
     | plan_type     | plan                                                                                                                     |
     +---------------+--------------------------------------------------------------------------------------------------------------------------+
@@ -3515,7 +3515,7 @@ async fn test_count_wildcard_on_where_scalar_subquery() -> Result<()> {
     |               |       CoalescePartitionsExec                                                                                             |
     |               |         ProjectionExec: expr=[count(*)@1 as count(*), a@0 as a, true as __always_true]                                   |
     |               |           AggregateExec: mode=FinalPartitioned, gby=[a@0 as a], aggr=[count(1) as count(*)]                              |
-    |               |             RepartitionExec: partitioning=Hash([a@0], 4), input_partitions=1                                             |
+    |               |             RepartitionExec: partitioning=Hash([a@0], 4), input_partitions=1, max_aggr_partition_factor=16               |
     |               |               AggregateExec: mode=Partial, gby=[a@0 as a], aggr=[count(1) as count(*)]                                   |
     |               |                 DataSourceExec: partitions=1, partition_sizes=[1]                                                        |
     |               |       DataSourceExec: partitions=1, partition_sizes=[1]                                                                  |

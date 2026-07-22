@@ -73,9 +73,12 @@ async fn explain_analyze_baseline_metrics() {
     );
 
     {
+        // With hash aggregate subpartitioning, the repartition splits rows into
+        // one run per relative aggregate partition, so the 5 groups arrive (and
+        // are emitted) in 4 batches instead of 3.
         let expected_batch_count_after_repartition =
             if cfg!(not(feature = "force_hash_collisions")) {
-                "output_batches=3"
+                "output_batches=4"
             } else {
                 "output_batches=1"
             };
@@ -772,12 +775,12 @@ async fn test_physical_plan_display_indent() {
 
     assert_snapshot!(
         actual,
-        @r"
+        @"
     SortPreservingMergeExec: [the_min@2 DESC], fetch=10
       ProjectionExec: expr=[c1@0 as c1, max(aggregate_test_100.c12)@1 as max(aggregate_test_100.c12), min(aggregate_test_100.c12)@2 as the_min]
         SortExec: TopK(fetch=10), expr=[min(aggregate_test_100.c12)@2 DESC], preserve_partitioning=[true]
           AggregateExec: mode=FinalPartitioned, gby=[c1@0 as c1], aggr=[max(aggregate_test_100.c12), min(aggregate_test_100.c12)]
-            RepartitionExec: partitioning=Hash([c1@0], 9000), input_partitions=9000
+            RepartitionExec: partitioning=Hash([c1@0], 9000), input_partitions=9000, max_aggr_partition_factor=16
               AggregateExec: mode=Partial, gby=[c1@0 as c1], aggr=[max(aggregate_test_100.c12), min(aggregate_test_100.c12)]
                 FilterExec: c12@1 < 10
                   RepartitionExec: partitioning=RoundRobinBatch(9000), input_partitions=1

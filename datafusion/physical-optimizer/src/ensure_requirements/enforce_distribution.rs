@@ -698,6 +698,22 @@ fn add_roundrobin_on_top(
     }
 }
 
+/// Number of aggregate subpartitions per output partition for a hash
+/// repartition inserted directly above `input`.
+///
+/// Returns a factor greater than one only when `input` is a partial hash
+/// aggregate, so the final aggregate can process the repartitioned input one
+/// smaller aggregate partition at a time.
+fn hash_aggregate_partition_factor(input: &Arc<dyn ExecutionPlan>) -> usize {
+    const DEFAULT_HASH_AGGREGATE_PARTITION_FACTOR: usize = 16;
+
+    input
+        .downcast_ref::<AggregateExec>()
+        .filter(|aggregate| aggregate.mode() == &AggregateMode::Partial)
+        .map(|_| DEFAULT_HASH_AGGREGATE_PARTITION_FACTOR)
+        .unwrap_or(1)
+}
+
 // TODO: remove this temporary bridge once [`Partitioning::Range`]
 // generally satisfies [`Distribution::KeyPartitioned`] through
 // [`Partitioning::satisfaction`].
@@ -921,9 +937,10 @@ pub fn replace_order_preserving_variants(
     } else if let Some(repartition) = context.plan.downcast_ref::<RepartitionExec>()
         && repartition.preserve_order()
     {
-        context.plan = Arc::new(RepartitionExec::try_new(
+        context.plan = Arc::new(RepartitionExec::try_new_with_max_aggr_partition_factor(
             Arc::clone(&context.children[0].plan),
             repartition.partitioning().clone(),
+            repartition.max_aggr_partition_factor(),
         )?);
         return Ok(context);
     }
@@ -1384,11 +1401,15 @@ pub fn ensure_distribution(
                         //   `config.optimizer.prefer_existing_sort`).
                         let partitioning = Distribution::KeyPartitioned(exprs.to_vec())
                             .create_partitioning(target_partitions);
-                        let repartition = RepartitionExec::try_new(
-                            Arc::clone(&child.plan),
-                            partitioning,
-                        )?
-                        .with_preserve_order();
+                        let max_aggr_partition_factor =
+                            hash_aggregate_partition_factor(&child.plan);
+                        let repartition =
+                            RepartitionExec::try_new_with_max_aggr_partition_factor(
+                                Arc::clone(&child.plan),
+                                partitioning,
+                                max_aggr_partition_factor,
+                            )?
+                            .with_preserve_order();
                         let plan = Arc::new(repartition) as _;
                         child = DistributionContext::new(plan, true, vec![child]);
                     }
