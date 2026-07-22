@@ -32,6 +32,10 @@ use super::metrics::{self, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
 use super::{
     DisplayAs, ExecutionPlanProperties, RecordBatchStream, SendableRecordBatchStream,
 };
+use crate::aggregates::{
+    PartitionRun, append_subpartition_column, partition_runs_from_column,
+    relative_partition, relative_partition_schema, with_relative_partition,
+};
 use crate::coalesce::LimitedBatchCoalescer;
 use crate::execution_plan::{CardinalityEffect, EvaluationType, SchedulingType};
 use crate::hash_utils::create_hashes;
@@ -148,7 +152,7 @@ enum RepartitionBatch {
     /// The actual batch can be retrieved by reading from the SpillPoolStream.
     /// This variant contains no data itself - it's just a signal to the reader
     /// to fetch the next batch from the spill stream.
-    Spilled,
+    Spilled { relative_partition: Option<usize> },
 }
 
 type MaybeBatch = Option<Result<RepartitionBatch>>;
@@ -213,6 +217,10 @@ impl OutputChannel {
     /// Used after [`OutputChannel::coalesce`] for performance purposes.
     async fn send(&mut self, batch: RecordBatch) -> Result<(), SendError<MaybeBatch>> {
         let size = batch.get_array_memory_size();
+        let relative_partition = match relative_partition(batch.schema_ref()) {
+            Ok(relative_partition) => relative_partition,
+            Err(err) => return self.sender.send(Some(Err(err))).await,
+        };
 
         // Decide the payload outside of any await: never hold a MutexGuard
         // across an await point.
@@ -220,7 +228,9 @@ impl OutputChannel {
             match self.reservation.try_grow(size) {
                 Ok(_) => (Ok(RepartitionBatch::Memory(batch)), true),
                 Err(_) => match self.spill_writer.push_batch(&batch) {
-                    Ok(()) => (Ok(RepartitionBatch::Spilled), false),
+                    Ok(()) => {
+                        (Ok(RepartitionBatch::Spilled { relative_partition }), false)
+                    }
                     Err(err) => (Err(err), false),
                 },
             }
@@ -249,7 +259,7 @@ impl OutputChannel {
 /// A producer-side coalescer shared across all input tasks targeting a
 /// single output partition.
 ///
-/// Bundles the [`LimitedBatchCoalescer`] (behind a [`Mutex`]) with the
+/// Bundles the [`BatchCoalescer`] (behind a [`Mutex`]) with the
 /// active-sender counter that tracks how many input tasks may still push
 /// into it. The last task to call [`Self::finalize`] is the one that
 /// finalizes the coalescer and ships the residual batch.
@@ -257,18 +267,32 @@ impl OutputChannel {
 /// Cheap to [`Clone`]: both fields are [`Arc`]s.
 #[derive(Clone)]
 struct SharedCoalescer {
-    inner: Arc<Mutex<LimitedBatchCoalescer>>,
+    inner: Arc<Mutex<BatchCoalescer>>,
     active_senders: Arc<AtomicUsize>,
 }
 
 impl SharedCoalescer {
-    fn new(schema: SchemaRef, target_batch_size: usize, num_senders: usize) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(LimitedBatchCoalescer::new(
+    fn new(
+        schema: &SchemaRef,
+        target_batch_size: usize,
+        num_senders: usize,
+        num_relative_partitions: usize,
+    ) -> Self {
+        let coalescer = if num_relative_partitions > 1 {
+            BatchCoalescer::Partitioned(PartitionedLimitedBatchCoalescer::new(
                 schema,
                 target_batch_size,
+                num_relative_partitions,
+            ))
+        } else {
+            BatchCoalescer::Single(LimitedBatchCoalescer::new(
+                Arc::clone(schema),
+                target_batch_size,
                 None,
-            ))),
+            ))
+        };
+        Self {
+            inner: Arc::new(Mutex::new(coalescer)),
             active_senders: Arc::new(AtomicUsize::new(num_senders)),
         }
     }
@@ -277,10 +301,10 @@ impl SharedCoalescer {
     /// batches. The mutex is held only briefly.
     fn push_and_drain(&self, batch: RecordBatch) -> Result<Vec<RecordBatch>> {
         let mut acc = Vec::new();
-        let mut c = self.inner.lock();
-        c.push_batch(batch)?;
-        while let Some(b) = c.next_completed_batch() {
-            acc.push(b);
+        let mut coalescer = self.inner.lock();
+        coalescer.push_batch(batch)?;
+        while let Some(batch) = coalescer.next_completed_batch() {
+            acc.push(batch);
         }
         Ok(acc)
     }
@@ -294,12 +318,100 @@ impl SharedCoalescer {
             return Ok(vec![]);
         }
         let mut acc = Vec::new();
-        let mut c = self.inner.lock();
-        c.finish()?;
-        while let Some(b) = c.next_completed_batch() {
-            acc.push(b);
+        let mut coalescer = self.inner.lock();
+        coalescer.finish()?;
+        while let Some(batch) = coalescer.next_completed_batch() {
+            acc.push(batch);
         }
         Ok(acc)
+    }
+}
+
+enum BatchCoalescer {
+    Single(LimitedBatchCoalescer),
+    Partitioned(PartitionedLimitedBatchCoalescer),
+}
+
+impl BatchCoalescer {
+    fn push_batch(&mut self, batch: RecordBatch) -> Result<()> {
+        match self {
+            Self::Single(coalescer) => {
+                coalescer.push_batch(batch)?;
+            }
+            Self::Partitioned(coalescer) => coalescer.push_batch(batch)?,
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        match self {
+            Self::Single(coalescer) => coalescer.finish(),
+            Self::Partitioned(coalescer) => coalescer.finish(),
+        }
+    }
+
+    fn next_completed_batch(&mut self) -> Option<RecordBatch> {
+        match self {
+            Self::Single(coalescer) => coalescer.next_completed_batch(),
+            Self::Partitioned(coalescer) => coalescer.next_completed_batch(),
+        }
+    }
+}
+
+/// One [`LimitedBatchCoalescer`] per relative aggregate partition, so rows
+/// from different relative partitions are never coalesced together.
+struct PartitionedLimitedBatchCoalescer {
+    coalescers: Vec<LimitedBatchCoalescer>,
+}
+
+impl PartitionedLimitedBatchCoalescer {
+    fn new(
+        schema: &SchemaRef,
+        target_batch_size: usize,
+        num_relative_partitions: usize,
+    ) -> Self {
+        let coalescers = (0..num_relative_partitions)
+            .map(|relative_partition| {
+                LimitedBatchCoalescer::new(
+                    relative_partition_schema(schema, relative_partition),
+                    target_batch_size,
+                    None,
+                )
+            })
+            .collect();
+        Self { coalescers }
+    }
+
+    fn push_batch(&mut self, batch: RecordBatch) -> Result<()> {
+        let (batch, runs) = partition_runs_from_column(batch)?;
+        let num_relative_partitions = self.coalescers.len();
+        let mut offset = 0;
+        for run in runs {
+            let relative_partition = run.relative_partition;
+            let coalescer = self.coalescers.get_mut(relative_partition).ok_or_else(|| {
+                DataFusionError::Internal(format!(
+                    "Relative partition {relative_partition} exceeds configured partition count {num_relative_partitions}"
+                ))
+            })?;
+            let run_batch =
+                with_relative_partition(batch.slice(offset, run.len), relative_partition);
+            coalescer.push_batch(run_batch)?;
+            offset += run.len;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        for coalescer in &mut self.coalescers {
+            coalescer.finish()?;
+        }
+        Ok(())
+    }
+
+    fn next_completed_batch(&mut self) -> Option<RecordBatch> {
+        self.coalescers
+            .iter_mut()
+            .find_map(LimitedBatchCoalescer::next_completed_batch)
     }
 }
 
@@ -431,6 +543,7 @@ impl RepartitionExecState {
         name: &str,
         context: &Arc<TaskContext>,
         spill_manager: SpillManager,
+        max_aggr_partition_factor: usize,
     ) -> Result<&mut ConsumingInputStreamsState> {
         let streams_and_metrics = match self {
             RepartitionExecState::NotInitialized => {
@@ -527,9 +640,10 @@ impl RepartitionExecState {
             // channel and `StreamingMergeBuilder` handles batching.
             let shared_coalescer = (!preserve_order).then(|| {
                 SharedCoalescer::new(
-                    input.schema(),
+                    &input.schema(),
                     context.session_config().batch_size(),
                     num_input_partitions,
+                    max_aggr_partition_factor,
                 )
             });
 
@@ -583,6 +697,7 @@ impl RepartitionExecState {
                 // preserve_order depends on partition index to start from 0
                 if preserve_order { 0 } else { i },
                 num_input_partitions,
+                max_aggr_partition_factor,
             ));
 
             // In a separate task, wait for each input to be done
@@ -615,6 +730,7 @@ enum BatchPartitionerState {
         hash_buffer: Vec<u64>,
         indices: Vec<Vec<u32>>,
     },
+    HashAggregate(HashAggregateBatchPartitioner),
     RoundRobin {
         num_partitions: usize,
         next_idx: usize,
@@ -631,6 +747,52 @@ enum BatchPartitionerState {
         /// Buffer of `ScalarValue` used to represent the values for a row - based on the `LexOrdering` ordering - to compare against split points
         partition_buffer: Vec<ScalarValue>,
     },
+}
+
+/// Partitions partial aggregate output into aggregate subpartitions.
+struct HashAggregateBatchPartitioner {
+    exprs: Vec<Arc<dyn PhysicalExpr>>,
+    partition_reducer: StrengthReducedU64,
+    hash_buffer: Vec<u64>,
+    indices: Vec<Vec<u32>>,
+    num_partitions: usize,
+    max_aggr_partition_factor: usize,
+}
+
+impl HashAggregateBatchPartitioner {
+    fn new(
+        exprs: Vec<Arc<dyn PhysicalExpr>>,
+        num_partitions: usize,
+        max_aggr_partition_factor: usize,
+    ) -> Result<Self> {
+        if num_partitions == 0 {
+            return internal_err!(
+                "Hash aggregate repartition requires at least one partition"
+            );
+        }
+        if max_aggr_partition_factor == 0 {
+            return internal_err!(
+                "Hash aggregate repartition requires at least one aggregate partition per output partition"
+            );
+        }
+
+        let max_aggr_partitions = num_partitions
+            .checked_mul(max_aggr_partition_factor)
+            .ok_or_else(|| {
+            DataFusionError::Internal(
+                "Hash aggregate repartition partition count overflow".to_string(),
+            )
+        })?;
+
+        Ok(Self {
+            exprs,
+            partition_reducer: StrengthReducedU64::new(max_aggr_partitions as u64),
+            hash_buffer: vec![],
+            indices: vec![vec![]; max_aggr_partitions],
+            num_partitions,
+            max_aggr_partition_factor,
+        })
+    }
 }
 
 /// Fixed RandomState used for hash repartitioning to ensure consistent behavior across
@@ -738,6 +900,29 @@ impl BatchPartitioner {
                 hash_buffer: vec![],
                 indices: vec![vec![]; num_partitions],
             },
+            timer,
+        })
+    }
+
+    /// Create a new [`BatchPartitioner`] for hash aggregation repartitioning.
+    ///
+    /// Rows are first split into `num_partitions * max_aggr_partition_factor`
+    /// aggregate partitions. Each group of `max_aggr_partition_factor`
+    /// aggregate partitions maps back to one output partition.
+    pub fn new_hash_aggregate_partitioner(
+        exprs: Vec<Arc<dyn PhysicalExpr>>,
+        num_partitions: usize,
+        max_aggr_partition_factor: usize,
+        timer: metrics::Time,
+    ) -> Result<Self> {
+        Ok(Self {
+            state: BatchPartitionerState::HashAggregate(
+                HashAggregateBatchPartitioner::new(
+                    exprs,
+                    num_partitions,
+                    max_aggr_partition_factor,
+                )?,
+            ),
             timer,
         })
     }
@@ -872,7 +1057,17 @@ impl BatchPartitioner {
         &mut self,
         batch: RecordBatch,
     ) -> Result<impl Iterator<Item = Result<(usize, RecordBatch)>> + Send + '_> {
-        let it: Box<dyn Iterator<Item = Result<(usize, RecordBatch)>> + Send> =
+        Ok(self
+            .partition_iter_with_relative_partition(batch)?
+            .map(|res| res.map(|(partition, _, batch)| (partition, batch))))
+    }
+
+    fn partition_iter_with_relative_partition(
+        &mut self,
+        batch: RecordBatch,
+    ) -> Result<impl Iterator<Item = Result<(usize, usize, RecordBatch)>> + Send + '_>
+    {
+        let it: Box<dyn Iterator<Item = Result<(usize, usize, RecordBatch)>> + Send> =
             match &mut self.state {
                 BatchPartitionerState::RoundRobin {
                     num_partitions,
@@ -880,7 +1075,7 @@ impl BatchPartitioner {
                 } => {
                     let idx = *next_idx;
                     *next_idx = (*next_idx + 1) % *num_partitions;
-                    Box::new(std::iter::once(Ok((idx, batch))))
+                    Box::new(std::iter::once(Ok((idx, 0, batch))))
                 }
                 BatchPartitionerState::Hash {
                     exprs,
@@ -888,30 +1083,28 @@ impl BatchPartitioner {
                     hash_buffer,
                     indices,
                 } => {
-                    // Tracking time required for distributing indexes across output partitions
-                    let timer = self.timer.timer();
-
-                    let arrays =
-                        evaluate_expressions_to_arrays(exprs.as_slice(), &batch)?;
-
-                    hash_buffer.clear();
-                    hash_buffer.resize(batch.num_rows(), 0);
-
-                    create_hashes(
-                        &arrays,
-                        REPARTITION_RANDOM_STATE.random_state(),
+                    let partitioned_batches = Self::partition_hash_batch(
+                        &batch,
+                        exprs,
+                        *partition_reducer,
                         hash_buffer,
+                        indices,
+                        &self.timer,
+                        |partition| (partition, 0),
                     )?;
 
-                    indices.iter_mut().for_each(|v| v.clear());
-
-                    partition_reducer.partition_indices(hash_buffer, indices);
-
-                    // Finished building index-arrays for output partitions
-                    timer.done();
-
-                    let partitioned_batches =
-                        Self::partition_grouped_take(&batch, indices, &self.timer)?;
+                    Box::new(partitioned_batches.into_iter())
+                }
+                BatchPartitionerState::HashAggregate(partitioner) => {
+                    let partitioned_batches = Self::partition_hash_aggregate_batch(
+                        &batch,
+                        &partitioner.exprs,
+                        partitioner.partition_reducer,
+                        &mut partitioner.hash_buffer,
+                        &mut partitioner.indices,
+                        &self.timer,
+                        partitioner.max_aggr_partition_factor,
+                    )?;
 
                     Box::new(partitioned_batches.into_iter())
                 }
@@ -926,7 +1119,7 @@ impl BatchPartitioner {
                     let timer = self.timer.timer();
                     if split_points.is_empty() {
                         timer.done();
-                        Box::new(std::iter::once(Ok((0, batch))))
+                        Box::new(std::iter::once(Ok((0, 0, batch))))
                     } else {
                         let arrays = evaluate_expressions_to_arrays(
                             ordering.iter().map(|e| &e.expr),
@@ -946,8 +1139,12 @@ impl BatchPartitioner {
                         // Finished building index-arrays for output partitions
                         timer.done();
 
-                        let partitioned_batches =
-                            Self::partition_grouped_take(&batch, indices, &self.timer)?;
+                        let partitioned_batches = Self::partition_grouped_take(
+                            &batch,
+                            indices,
+                            &self.timer,
+                            |partition| (partition, 0),
+                        )?;
 
                         Box::new(partitioned_batches.into_iter())
                     }
@@ -998,6 +1195,9 @@ impl BatchPartitioner {
             BatchPartitionerState::RoundRobin { num_partitions, .. } => *num_partitions,
             BatchPartitionerState::Hash { indices, .. }
             | BatchPartitionerState::Range { indices, .. } => indices.len(),
+            BatchPartitionerState::HashAggregate(partitioner) => {
+                partitioner.num_partitions
+            }
         }
     }
 
@@ -1017,11 +1217,158 @@ impl BatchPartitioner {
     ///
     /// this method takes rows in `[2, 5, 0, 3, 4]` order once, then returns
     /// `partition 0 = slice(0, 2)` and `partition 2 = slice(2, 3)`.
+    fn partition_hash_batch(
+        batch: &RecordBatch,
+        exprs: &[Arc<dyn PhysicalExpr>],
+        partition_reducer: StrengthReducedU64,
+        hash_buffer: &mut Vec<u64>,
+        indices: &mut [Vec<u32>],
+        timer: &metrics::Time,
+        mut map_partition: impl FnMut(usize) -> (usize, usize),
+    ) -> Result<Vec<Result<(usize, usize, RecordBatch)>>> {
+        let partition_timer = timer.timer();
+
+        let arrays = evaluate_expressions_to_arrays(exprs, batch)?;
+
+        hash_buffer.clear();
+        hash_buffer.resize(batch.num_rows(), 0);
+
+        create_hashes(
+            &arrays,
+            REPARTITION_RANDOM_STATE.random_state(),
+            hash_buffer,
+        )?;
+
+        indices.iter_mut().for_each(|values| values.clear());
+
+        partition_reducer.partition_indices(hash_buffer, indices);
+
+        partition_timer.done();
+
+        Self::partition_grouped_take(batch, indices, timer, |partition| {
+            map_partition(partition)
+        })
+    }
+
+    fn partition_hash_aggregate_batch(
+        batch: &RecordBatch,
+        exprs: &[Arc<dyn PhysicalExpr>],
+        partition_reducer: StrengthReducedU64,
+        hash_buffer: &mut Vec<u64>,
+        indices: &mut [Vec<u32>],
+        timer: &metrics::Time,
+        max_aggr_partition_factor: usize,
+    ) -> Result<Vec<Result<(usize, usize, RecordBatch)>>> {
+        let partition_timer = timer.timer();
+
+        let arrays = evaluate_expressions_to_arrays(exprs, batch)?;
+
+        hash_buffer.clear();
+        hash_buffer.resize(batch.num_rows(), 0);
+
+        create_hashes(
+            &arrays,
+            REPARTITION_RANDOM_STATE.random_state(),
+            hash_buffer,
+        )?;
+
+        indices.iter_mut().for_each(|values| values.clear());
+
+        partition_reducer.partition_indices(hash_buffer, indices);
+
+        partition_timer.done();
+
+        Self::partition_hash_aggregate_grouped_take(
+            batch,
+            indices,
+            timer,
+            max_aggr_partition_factor,
+        )
+    }
+
+    fn partition_hash_aggregate_grouped_take(
+        batch: &RecordBatch,
+        indices: &mut [Vec<u32>],
+        timer: &metrics::Time,
+        max_aggr_partition_factor: usize,
+    ) -> Result<Vec<Result<(usize, usize, RecordBatch)>>> {
+        let mut output_ranges = Vec::with_capacity(indices.len());
+        let mut reordered_indices = Vec::with_capacity(batch.num_rows());
+
+        for (aggr_partition, p_indices) in indices.iter_mut().enumerate() {
+            if p_indices.is_empty() {
+                continue;
+            }
+
+            let start = reordered_indices.len();
+            reordered_indices.extend_from_slice(p_indices);
+            output_ranges.push((
+                aggr_partition / max_aggr_partition_factor,
+                PartitionRun::new(
+                    aggr_partition % max_aggr_partition_factor,
+                    p_indices.len(),
+                )?,
+                start,
+            ));
+            p_indices.clear();
+        }
+
+        if reordered_indices.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let batches = {
+            let _timer = timer.timer();
+            let indices_array: PrimitiveArray<UInt32Type> = reordered_indices.into();
+            let columns = take_arrays(batch.columns(), &indices_array, None)?;
+
+            let mut options = RecordBatchOptions::new();
+            options = options.with_row_count(Some(indices_array.len()));
+            let reordered_batch =
+                RecordBatch::try_new_with_options(batch.schema(), columns, &options)?;
+
+            let mut output_batches = Vec::new();
+            let mut current_output_partition = None;
+            let mut current_start = 0;
+            let mut current_len = 0;
+            let mut current_runs = Vec::new();
+
+            for (output_partition, run, start) in output_ranges {
+                if current_output_partition != Some(output_partition) {
+                    if let Some(partition) = current_output_partition {
+                        let batch = reordered_batch.slice(current_start, current_len);
+                        let batch = append_subpartition_column(&batch, &current_runs)?;
+                        output_batches.push(Ok((partition, 0, batch)));
+                    }
+
+                    current_output_partition = Some(output_partition);
+                    current_start = start;
+                    current_len = 0;
+                    current_runs.clear();
+                }
+
+                current_len += run.len;
+                current_runs.push(run);
+            }
+
+            if let Some(partition) = current_output_partition {
+                let batch = reordered_batch.slice(current_start, current_len);
+                let batch = append_subpartition_column(&batch, &current_runs)?;
+                output_batches.push(Ok((partition, 0, batch)));
+            }
+
+            output_batches
+        };
+
+        Ok(batches)
+    }
+
     fn partition_grouped_take(
         batch: &RecordBatch,
         indices: &mut [Vec<u32>],
         timer: &metrics::Time,
-    ) -> Result<Vec<Result<(usize, RecordBatch)>>> {
+        mut map_partition: impl FnMut(usize) -> (usize, usize),
+    ) -> Result<Vec<Result<(usize, usize, RecordBatch)>>> {
         let mut partition_ranges = Vec::with_capacity(indices.len());
         let mut reordered_indices = Vec::with_capacity(batch.num_rows());
 
@@ -1032,7 +1379,13 @@ impl BatchPartitioner {
 
             let start = reordered_indices.len();
             reordered_indices.extend_from_slice(p_indices);
-            partition_ranges.push((partition, start, p_indices.len()));
+            let (output_partition, relative_partition) = map_partition(partition);
+            partition_ranges.push((
+                output_partition,
+                relative_partition,
+                start,
+                p_indices.len(),
+            ));
             p_indices.clear();
         }
 
@@ -1052,8 +1405,12 @@ impl BatchPartitioner {
 
             partition_ranges
                 .into_iter()
-                .map(|(partition, start, len)| {
-                    Ok((partition, reordered_batch.slice(start, len)))
+                .map(|(partition, relative_partition, start, len)| {
+                    Ok((
+                        partition,
+                        relative_partition,
+                        reordered_batch.slice(start, len),
+                    ))
                 })
                 .collect()
         };
@@ -1128,7 +1485,10 @@ impl BatchPartitioner {
 /// batches adhere to the configured `datafusion.execution.batch_size` for efficient operations,
 /// and for that, it will automatically coalesce batches right after repartitioning.
 ///
-/// For this, one shared [`LimitedBatchCoalescer`] per output partition is used:
+/// For this, one shared [`BatchCoalescer`] per output partition is used. Hash
+/// aggregate repartitioning uses one inner [`LimitedBatchCoalescer`] per relative
+/// aggregate partition so rows from different relative partitions are never
+/// coalesced together:
 ///
 /// ```text
 ///                         ┌───┐                           ┌───┐
@@ -1204,6 +1564,8 @@ pub struct RepartitionExec {
     /// Boolean flag to decide whether to preserve ordering. If true means
     /// `SortPreservingRepartitionExec`, false means `RepartitionExec`.
     preserve_order: bool,
+    /// Number of aggregate partitions mapped to one output partition.
+    max_aggr_partition_factor: usize,
     /// Cache holding plan properties like equivalences, output partitioning etc.
     cache: Arc<PlanProperties>,
 }
@@ -1270,6 +1632,11 @@ impl RepartitionExec {
         self.preserve_order
     }
 
+    /// Return the number of aggregate partitions per output partition.
+    pub fn max_aggr_partition_factor(&self) -> usize {
+        self.max_aggr_partition_factor
+    }
+
     /// Get name used to display this Exec
     pub fn name(&self) -> &str {
         "RepartitionExec"
@@ -1291,6 +1658,13 @@ impl DisplayAs for RepartitionExec {
 
                 if self.preserve_order {
                     write!(f, ", preserve_order=true")?;
+                }
+                if self.max_aggr_partition_factor > 1 {
+                    write!(
+                        f,
+                        ", max_aggr_partition_factor={}",
+                        self.max_aggr_partition_factor
+                    )?;
                 } else if input_partition_count <= 1
                     && self.input.output_ordering().is_some()
                 {
@@ -1316,6 +1690,13 @@ impl DisplayAs for RepartitionExec {
 
                 if self.preserve_order {
                     writeln!(f, "preserve_order={}", self.preserve_order)?;
+                }
+                if self.max_aggr_partition_factor > 1 {
+                    writeln!(
+                        f,
+                        "max_aggr_partition_factor={}",
+                        self.max_aggr_partition_factor
+                    )?;
                 }
                 Ok(())
             }
@@ -1346,6 +1727,7 @@ impl ExecutionPlan for RepartitionExec {
             children.swap_remove(0),
             self.partitioning().clone(),
         )?;
+        repartition.max_aggr_partition_factor = self.max_aggr_partition_factor;
         if self.preserve_order {
             repartition = repartition.with_preserve_order();
         }
@@ -1389,6 +1771,14 @@ impl ExecutionPlan for RepartitionExec {
         let partitioning = self.partitioning().clone();
         let metrics = self.metrics.clone();
         let preserve_order = self.sort_exprs().is_some();
+        // Aggregate subpartitioning relies on the shared coalescer to strip the
+        // internal subpartition column, and that coalescer only exists in
+        // non-preserve-order mode. Fall back to plain hash routing otherwise.
+        let max_aggr_partition_factor = if preserve_order {
+            1
+        } else {
+            self.max_aggr_partition_factor
+        };
         let name = self.name().to_owned();
         let schema = self.schema();
         let schema_captured = Arc::clone(&schema);
@@ -1427,6 +1817,7 @@ impl ExecutionPlan for RepartitionExec {
                     &name,
                     &context,
                     spill_manager.clone(),
+                    max_aggr_partition_factor,
                 )?;
 
                 // now return stream for the specified *output* partition which will
@@ -1700,6 +2091,7 @@ impl ExecutionPlan for RepartitionExec {
             state: Arc::clone(&self.state),
             metrics: self.metrics.clone(),
             preserve_order: self.preserve_order,
+            max_aggr_partition_factor: self.max_aggr_partition_factor,
             cache: new_properties.into(),
         })))
     }
@@ -1713,6 +2105,28 @@ impl RepartitionExec {
         input: Arc<dyn ExecutionPlan>,
         partitioning: Partitioning,
     ) -> Result<Self> {
+        Self::try_new_with_max_aggr_partition_factor(input, partitioning, 1)
+    }
+
+    /// Create a repartition operator with aggregate subpartitioning enabled.
+    pub fn try_new_with_max_aggr_partition_factor(
+        input: Arc<dyn ExecutionPlan>,
+        partitioning: Partitioning,
+        max_aggr_partition_factor: usize,
+    ) -> Result<Self> {
+        if max_aggr_partition_factor == 0 {
+            return internal_err!(
+                "RepartitionExec requires max_aggr_partition_factor to be at least one"
+            );
+        }
+        if max_aggr_partition_factor > 1
+            && !matches!(partitioning, Partitioning::Hash(_, _))
+        {
+            return internal_err!(
+                "Hash aggregate repartition can only be used with hash partitioning"
+            );
+        }
+
         let preserve_order = false;
         let cache = Self::compute_properties(&input, partitioning, preserve_order);
         Ok(RepartitionExec {
@@ -1720,6 +2134,7 @@ impl RepartitionExec {
             state: Default::default(),
             metrics: ExecutionPlanMetricsSet::new(),
             preserve_order,
+            max_aggr_partition_factor,
             cache: Arc::new(cache),
         })
     }
@@ -1805,13 +2220,25 @@ impl RepartitionExec {
         metrics: RepartitionMetrics,
         input_partition: usize,
         num_input_partitions: usize,
+        max_aggr_partition_factor: usize,
     ) -> Result<()> {
-        let mut partitioner = BatchPartitioner::try_new(
-            partitioning,
-            metrics.repartition_time.clone(),
-            input_partition,
-            num_input_partitions,
-        )?;
+        let mut partitioner = if max_aggr_partition_factor > 1
+            && let Partitioning::Hash(exprs, num_partitions) = &partitioning
+        {
+            BatchPartitioner::new_hash_aggregate_partitioner(
+                exprs.clone(),
+                *num_partitions,
+                max_aggr_partition_factor,
+                metrics.repartition_time.clone(),
+            )?
+        } else {
+            BatchPartitioner::try_new(
+                partitioning,
+                metrics.repartition_time.clone(),
+                input_partition,
+                num_input_partitions,
+            )?
+        };
 
         // While there are still outputs to send to, keep pulling inputs
         let mut batches_until_yield = partitioner.num_partitions();
@@ -1832,8 +2259,8 @@ impl RepartitionExec {
                 continue;
             }
 
-            for res in partitioner.partition_iter(batch)? {
-                let (partition, batch) = res?;
+            for res in partitioner.partition_iter_with_relative_partition(batch)? {
+                let (partition, _relative_partition, batch) = res?;
 
                 let timer = metrics.send_time[partition].timer();
                 // if there is still a receiver, send to it
@@ -1982,7 +2409,7 @@ enum StreamState {
     ReadingMemory,
     /// Waiting for a spilled batch from the spill stream.
     /// Must not poll channel until spilled batch is received to preserve ordering.
-    ReadingSpilled,
+    ReadingSpilled { relative_partition: Option<usize> },
 }
 
 /// This struct converts a receiver to a stream.
@@ -2067,11 +2494,12 @@ impl PerPartitionStream {
                                 self.reservation.shrink(batch.get_array_memory_size());
                                 return Poll::Ready(Some(Ok(batch)));
                             }
-                            Ok(RepartitionBatch::Spilled) => {
+                            Ok(RepartitionBatch::Spilled { relative_partition }) => {
                                 // Batch was spilled, transition to reading from spill stream
                                 // We must block on spill stream until we get the batch
                                 // to preserve ordering
-                                self.state = StreamState::ReadingSpilled;
+                                self.state =
+                                    StreamState::ReadingSpilled { relative_partition };
                                 continue;
                             }
                             Err(e) => {
@@ -2094,11 +2522,17 @@ impl PerPartitionStream {
                         }
                     }
                 }
-                StreamState::ReadingSpilled => {
+                StreamState::ReadingSpilled { relative_partition } => {
                     // Poll spill stream for the spilled batch
                     match self.spill_stream.poll_next_unpin(cx) {
                         Poll::Ready(Some(Ok(batch))) => {
                             self.state = StreamState::ReadingMemory;
+                            let batch = match relative_partition {
+                                Some(partition) => {
+                                    with_relative_partition(batch, partition)
+                                }
+                                None => batch,
+                            };
                             return Poll::Ready(Some(Ok(batch)));
                         }
                         Poll::Ready(Some(Err(e))) => {
@@ -2177,6 +2611,83 @@ mod tests {
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_physical_expr::{PhysicalSortExpr, RangePartitioning, SplitPoint};
     use insta::assert_snapshot;
+
+    #[test]
+    fn partitioned_coalescer_keeps_relative_partitions_separate() -> Result<()> {
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("c0", DataType::UInt32, false)]));
+        let make_batch = |values: Vec<u32>, runs: &[PartitionRun]| {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(UInt32Array::from(values))],
+            )?;
+            append_subpartition_column(&batch, runs)
+        };
+        let mut coalescer = PartitionedLimitedBatchCoalescer::new(&schema, 4, 2);
+
+        coalescer.push_batch(make_batch(
+            vec![0, 1, 10, 11],
+            &[PartitionRun::new(0, 2)?, PartitionRun::new(1, 2)?],
+        )?)?;
+        coalescer.push_batch(make_batch(vec![2, 3], &[PartitionRun::new(0, 2)?])?)?;
+
+        let partition_zero = coalescer.next_completed_batch().unwrap();
+        assert_eq!(partition_zero.num_rows(), 4);
+        assert_eq!(relative_partition(partition_zero.schema_ref())?, Some(0));
+        assert!(coalescer.next_completed_batch().is_none());
+
+        coalescer.finish()?;
+        let partition_one = coalescer.next_completed_batch().unwrap();
+        assert_eq!(partition_one.num_rows(), 2);
+        assert_eq!(relative_partition(partition_one.schema_ref())?, Some(1));
+        assert!(coalescer.next_completed_batch().is_none());
+        Ok(())
+    }
+
+    // Covers hash aggregate partitioning mapping multiple aggregate partitions
+    // back to one output partition through an internal subpartition column.
+    #[test]
+    fn test_hash_aggregate_partitioner_appends_subpartition_column() -> Result<()> {
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("c0", DataType::UInt32, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(UInt32Array::from_iter_values(0..128))],
+        )?;
+        let timer = metrics::Time::default();
+        let mut partitioner = BatchPartitioner::new_hash_aggregate_partitioner(
+            vec![col("c0", &schema)?],
+            2,
+            4,
+            timer,
+        )?;
+
+        let mut seen = vec![vec![false; 4]; 2];
+        let mut num_rows = 0;
+        for result in partitioner.partition_iter_with_relative_partition(batch)? {
+            let (partition, relative_partition, batch) = result?;
+            assert!(partition < 2);
+            assert_eq!(relative_partition, 0);
+            assert_eq!(batch.num_columns(), 2);
+            num_rows += batch.num_rows();
+
+            let subpartitions = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<UInt32Array>()
+                .expect("subpartition column should be UInt32");
+            for value in subpartitions.iter() {
+                let value =
+                    value.expect("subpartition value should not be null") as usize;
+                assert!(value < 4);
+                seen[partition][value] = true;
+            }
+        }
+
+        assert_eq!(num_rows, 128);
+        assert!(seen.iter().flatten().all(|seen| *seen));
+        Ok(())
+    }
 
     #[test]
     fn strength_reduced_u64_remainder_matches_modulo() {

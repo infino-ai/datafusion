@@ -15,13 +15,21 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::marker::PhantomData;
+use std::sync::Arc;
+
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::Result;
 
 use crate::aggregates::AggregateExec;
+use crate::aggregates::group_values::new_group_values;
+use crate::aggregates::order::GroupOrdering;
 
-use super::common::{AggregateHashTable, FinalMarker, HashAggregateAccumulator};
+use super::common::{
+    AggregateHashTable, AggregateHashTableBuffer, AggregateHashTableState, FinalMarker,
+    HashAggregateAccumulator,
+};
 
 /// Implementation specific to final aggregation, where the table stores partial
 /// aggregate states and the input rows are also partial states.
@@ -70,5 +78,37 @@ impl AggregateHashTable<FinalMarker> {
     pub(in crate::aggregates) fn start_output(&mut self) -> Result<()> {
         self.start_outputting();
         Ok(())
+    }
+
+    /// Creates an empty table with the same configuration as this one.
+    ///
+    /// Final partitioned aggregation replays buffered relative aggregate
+    /// partitions one at a time, and each run must be aggregated into its own
+    /// table so equal group keys from different runs are not merged. This must
+    /// be called while the table is still in the building state, before
+    /// [`Self::start_output`] consumes it.
+    pub(in crate::aggregates) fn fresh_like(&self) -> Result<Self> {
+        let state = self.state.building();
+        let group_schema = state.group_by.group_schema(&self.input_schema)?;
+        let group_values = new_group_values(group_schema, &GroupOrdering::None)?;
+        let accumulators = state
+            .accumulators
+            .iter()
+            .map(HashAggregateAccumulator::empty_like)
+            .collect::<Result<Vec<_>>>()?;
+
+        Ok(AggregateHashTable {
+            group_by_metrics: self.group_by_metrics.clone(),
+            input_schema: Arc::clone(&self.input_schema),
+            output_schema: Arc::clone(&self.output_schema),
+            batch_size: self.batch_size,
+            state: AggregateHashTableState::Building(AggregateHashTableBuffer {
+                group_by: Arc::clone(&state.group_by),
+                group_values,
+                batch_group_indices: Default::default(),
+                accumulators,
+            }),
+            _mode: PhantomData,
+        })
     }
 }
