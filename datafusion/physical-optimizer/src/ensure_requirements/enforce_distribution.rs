@@ -707,9 +707,25 @@ fn add_roundrobin_on_top(
 fn hash_aggregate_partition_factor(input: &Arc<dyn ExecutionPlan>) -> usize {
     const DEFAULT_HASH_AGGREGATE_PARTITION_FACTOR: usize = 16;
 
+    /// Subpartitioning only pays when the final aggregation builds a table
+    /// large enough that per-run replay improves cache residency. Below this
+    /// estimated input row count the run bookkeeping and the extra take in
+    /// the repartition are pure overhead, so the factor stays 1. Estimates
+    /// are used at whatever precision the plan reports; an absent estimate
+    /// keeps the factor at 1 (no overhead on unknown inputs).
+    const SUBPARTITION_MIN_INPUT_ROWS: usize = 10_000_000;
+
     input
         .downcast_ref::<AggregateExec>()
         .filter(|aggregate| aggregate.mode() == &AggregateMode::Partial)
+        .filter(|aggregate| {
+            aggregate
+                .input()
+                .partition_statistics(None)
+                .ok()
+                .and_then(|stats| stats.num_rows.get_value().copied())
+                .is_some_and(|rows| rows >= SUBPARTITION_MIN_INPUT_ROWS)
+        })
         .map(|_| DEFAULT_HASH_AGGREGATE_PARTITION_FACTOR)
         .unwrap_or(1)
 }
