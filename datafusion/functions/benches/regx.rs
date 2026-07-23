@@ -31,7 +31,7 @@ use datafusion_functions::regex::regexpcount::regexp_count_func;
 use datafusion_functions::regex::regexpinstr::regexp_instr_func;
 use datafusion_functions::regex::regexplike::{RegexpLikeFunc, regexp_like};
 use datafusion_functions::regex::regexpmatch::regexp_match;
-use datafusion_functions::regex::regexpreplace::regexp_replace;
+use datafusion_functions::regex::regexpreplace::{RegexpReplaceFunc, regexp_replace};
 use rand::Rng;
 use rand::distr::Alphanumeric;
 use rand::prelude::IndexedRandom;
@@ -330,6 +330,79 @@ fn criterion_benchmark(c: &mut Criterion) {
             )
         })
     });
+
+    // Dictionary encoded input with a constant pattern/replacement: the
+    // replacement runs once per distinct value. Benchmarked against the same
+    // rows as a plain string array for comparison.
+    {
+        let mut rng = rand::rng();
+        let distinct: Vec<String> = (0..100)
+            .map(|_| {
+                (&mut rng)
+                    .sample_iter(&Alphanumeric)
+                    .take(20)
+                    .map(char::from)
+                    .collect()
+            })
+            .collect();
+        let rows: Vec<&str> = (0..1000)
+            .map(|_| {
+                distinct
+                    .choose(&mut rng)
+                    .expect("non-empty sample")
+                    .as_str()
+            })
+            .collect();
+        let flat = Arc::new(StringArray::from(rows)) as ArrayRef;
+        let dict_type =
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let dict = cast(&flat, &dict_type).unwrap();
+
+        let regexp_replace_func = RegexpReplaceFunc::new();
+        let scalar_rest = [
+            ColumnarValue::Scalar(ScalarValue::from("[a-h]+")),
+            ColumnarValue::Scalar(ScalarValue::from("XX")),
+            ColumnarValue::Scalar(ScalarValue::from("g")),
+        ];
+        let rest_fields = [
+            Field::new("arg_1", DataType::Utf8, false).into(),
+            Field::new("arg_2", DataType::Utf8, false).into(),
+            Field::new("arg_3", DataType::Utf8, false).into(),
+        ];
+        let return_field: Arc<Field> = Field::new("f", DataType::Utf8, true).into();
+
+        let make_args = |input: &ArrayRef, input_type: &DataType| ScalarFunctionArgs {
+            args: iter::once(ColumnarValue::Array(Arc::clone(input)))
+                .chain(scalar_rest.iter().cloned())
+                .collect(),
+            arg_fields: iter::once(Field::new("arg_0", input_type.clone(), true).into())
+                .chain(rest_fields.iter().cloned())
+                .collect(),
+            number_rows: 1000,
+            return_field: Arc::clone(&return_field),
+            config_options: Arc::new(ConfigOptions::default()),
+        };
+
+        c.bench_function("regexp_replace_1000 dictionary", |b| {
+            b.iter(|| {
+                black_box(
+                    regexp_replace_func
+                        .invoke_with_args(make_args(&dict, &dict_type))
+                        .expect("regexp_replace should work on dictionary values"),
+                )
+            })
+        });
+
+        c.bench_function("regexp_replace_1000 dictionary rows flattened", |b| {
+            b.iter(|| {
+                black_box(
+                    regexp_replace_func
+                        .invoke_with_args(make_args(&flat, &DataType::Utf8))
+                        .expect("regexp_replace should work on flattened values"),
+                )
+            })
+        });
+    }
 }
 
 criterion_group!(benches, criterion_benchmark);

@@ -20,11 +20,14 @@ use memchr::memchr;
 
 use arrow::array::ArrayDataBuilder;
 use arrow::array::BufferBuilder;
+use arrow::array::DictionaryArray;
 use arrow::array::GenericStringArray;
 use arrow::array::StringViewBuilder;
+use arrow::array::downcast_dictionary_array;
 use arrow::array::{Array, ArrayRef, OffsetSizeTrait};
 use arrow::array::{ArrayAccessor, StringViewArray};
 use arrow::array::{ArrayIter, AsArray, new_null_array};
+use arrow::compute::cast;
 use arrow::datatypes::DataType;
 use datafusion_common::ScalarValue;
 use datafusion_common::cast::{
@@ -36,7 +39,6 @@ use datafusion_common::{
     DataFusionError, Result, cast::as_generic_string_array, internal_err,
 };
 use datafusion_expr::ColumnarValue;
-use datafusion_expr::TypeSignature;
 use datafusion_expr::function::Hint;
 use datafusion_expr::{
     Documentation, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
@@ -100,17 +102,31 @@ impl Default for RegexpReplaceFunc {
 
 impl RegexpReplaceFunc {
     pub fn new() -> Self {
-        use DataType::*;
-        use TypeSignature::*;
         Self {
-            signature: Signature::one_of(
-                vec![
-                    Uniform(3, vec![Utf8View, LargeUtf8, Utf8]),
-                    Uniform(4, vec![Utf8View, LargeUtf8, Utf8]),
-                ],
-                Volatility::Immutable,
-            ),
+            // The signature is user defined (see `coerce_types`) so that a
+            // dictionary encoded string column is not cast row-by-row to a
+            // plain string type before the function runs. Keeping the
+            // dictionary lets the replacement run once per distinct value.
+            signature: Signature::user_defined(Volatility::Immutable),
         }
+    }
+}
+
+/// Returns true if `from` can be coerced to the string type `to`.
+///
+/// Mirrors the coercion previously provided by the uniform string signature
+/// `Uniform(_, [Utf8View, LargeUtf8, Utf8])`: `Utf8View` accepts the plain
+/// string types (and null), while `Utf8`/`LargeUtf8` accept any type.
+/// Dictionary arguments are judged by their value type.
+fn coercible_to_string(from: &DataType, to: &DataType) -> bool {
+    match (to, from) {
+        _ if from == to => true,
+        (_, DataType::Dictionary(_, value)) => coercible_to_string(value, to),
+        (DataType::Utf8View, DataType::Utf8 | DataType::LargeUtf8 | DataType::Null) => {
+            true
+        }
+        (DataType::Utf8 | DataType::LargeUtf8, _) => true,
+        _ => false,
     }
 }
 
@@ -121,6 +137,46 @@ impl ScalarUDFImpl for RegexpReplaceFunc {
 
     fn signature(&self) -> &Signature {
         &self.signature
+    }
+
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        if arg_types.len() != 3 && arg_types.len() != 4 {
+            return plan_err!(
+                "regexp_replace expects 3 or 4 arguments, got {}",
+                arg_types.len()
+            );
+        }
+
+        // Keep the first argument dictionary encoded when its values are
+        // plain strings: the replacement then runs once per distinct value
+        // instead of once per row. The remaining arguments coerce to the
+        // dictionary value type so every downstream kernel sees a single
+        // consistent string type.
+        if let DataType::Dictionary(_, value_type) = &arg_types[0]
+            && matches!(**value_type, DataType::Utf8 | DataType::LargeUtf8)
+        {
+            let mut coerced = vec![arg_types[0].clone()];
+            coerced.resize(arg_types.len(), value_type.as_ref().clone());
+            return Ok(coerced);
+        }
+
+        // Otherwise behave like a uniform string signature over
+        // [Utf8View, LargeUtf8, Utf8]: leave the types alone when they
+        // already agree on one accepted string type, else coerce everything
+        // to the first accepted type all arguments can convert to.
+        const CANDIDATES: [DataType; 3] =
+            [DataType::Utf8View, DataType::LargeUtf8, DataType::Utf8];
+        for candidate in &CANDIDATES {
+            if arg_types.iter().all(|t| t == candidate) {
+                return Ok(arg_types.to_vec());
+            }
+        }
+        for candidate in &CANDIDATES {
+            if arg_types.iter().all(|t| coercible_to_string(t, candidate)) {
+                return Ok(vec![candidate.clone(); arg_types.len()]);
+            }
+        }
+        plan_err!("regexp_replace does not support argument types {arg_types:?}")
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
@@ -180,10 +236,91 @@ fn regexp_replace_func(args: &[ColumnarValue]) -> Result<ArrayRef> {
         DataType::Utf8 => specialize_regexp_replace::<i32>(args),
         DataType::LargeUtf8 => specialize_regexp_replace::<i64>(args),
         DataType::Utf8View => specialize_regexp_replace::<i32>(args),
+        DataType::Dictionary(_, value_type) => match value_type.as_ref() {
+            DataType::Utf8 => dictionary_regexp_replace::<i32>(args),
+            DataType::LargeUtf8 => dictionary_regexp_replace::<i64>(args),
+            other => {
+                internal_err!(
+                    "Unsupported dictionary value type {other:?} for function regexp_replace"
+                )
+            }
+        },
         other => {
             internal_err!("Unsupported data type {other:?} for function regexp_replace")
         }
     }
+}
+
+/// `regexp_replace` over a dictionary encoded string column.
+///
+/// When the pattern, replacement and flags are all scalars the regex result
+/// only depends on the string value, so it is computed once per distinct
+/// dictionary value instead of once per row: the existing replacement kernels
+/// run over `values()` and the result is re-expanded through the original
+/// keys. The output is the flat string type declared by `return_type` (the
+/// replaced strings are not dictionary encoded), so the final step casts the
+/// rebuilt dictionary to its value type; that cast keeps null keys and null
+/// dictionary values null.
+///
+/// All dictionary key types are supported. If the pattern, replacement or
+/// flags vary per row, no work can be shared across rows and the input is
+/// flattened and handled by the row-at-a-time path instead.
+fn dictionary_regexp_replace<T: OffsetSizeTrait>(
+    args: &[ColumnarValue],
+) -> Result<ArrayRef> {
+    let value_type = match args[0].data_type() {
+        DataType::Dictionary(_, value_type) => value_type.as_ref().clone(),
+        other => {
+            return internal_err!(
+                "Expected dictionary input for regexp_replace, got {other:?}"
+            );
+        }
+    };
+
+    let dict_array = match &args[0] {
+        ColumnarValue::Array(array) => Arc::clone(array),
+        ColumnarValue::Scalar(scalar) => {
+            // A dictionary scalar holds a single value: flatten it and reuse
+            // the scalar handling of the row-at-a-time dispatch.
+            let flat = cast(&scalar.to_array()?, &value_type)?;
+            let scalar = ScalarValue::try_from_array(&flat, 0)?;
+            let mut flat_args = args.to_vec();
+            flat_args[0] = ColumnarValue::Scalar(scalar);
+            return specialize_regexp_replace::<T>(&flat_args);
+        }
+    };
+
+    let rest_are_scalars = args[1..]
+        .iter()
+        .all(|arg| matches!(arg, ColumnarValue::Scalar(_)));
+    if !rest_are_scalars {
+        // Per-row pattern/replacement/flags: flatten the dictionary and let
+        // the row-at-a-time path handle it.
+        let flat = cast(&dict_array, &value_type)?;
+        let mut flat_args = args.to_vec();
+        flat_args[0] = ColumnarValue::Array(flat);
+        return specialize_regexp_replace::<T>(&flat_args);
+    }
+
+    let dict_array = dict_array.as_ref();
+    downcast_dictionary_array!(
+        dict_array => {
+            // Run the replacement once per distinct dictionary value. The
+            // result has exactly one entry per dictionary value, with nulls
+            // preserved.
+            let mut value_args: Vec<ColumnarValue> = Vec::with_capacity(args.len());
+            value_args.push(ColumnarValue::Array(Arc::clone(dict_array.values())));
+            value_args.extend_from_slice(&args[1..]);
+            let replaced = specialize_regexp_replace::<T>(&value_args)?;
+
+            // Re-expand through the original keys, then materialize rows.
+            let expanded: DictionaryArray<_> = dict_array.with_values(replaced);
+            Ok(cast(&expanded, &value_type)?)
+        }
+        other => internal_err!(
+            "Unsupported dictionary key type {other:?} for function regexp_replace"
+        )
+    )
 }
 
 /// replace POSIX capture groups (like \1 or \\1) with Rust Regex group (like ${1})
@@ -753,8 +890,334 @@ fn specialize_regexp_replace<T: OffsetSizeTrait>(
 #[cfg(test)]
 mod tests {
     use arrow::array::*;
+    use arrow::datatypes::{
+        Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type,
+        UInt64Type,
+    };
 
     use super::*;
+
+    /// Runs regexp_replace over a dictionary input and over its flattened
+    /// (cast) twin and asserts the results are identical. Returns the
+    /// dictionary-path result for further assertions.
+    fn assert_dictionary_matches_flat(
+        dict: ArrayRef,
+        rest: &[ColumnarValue],
+    ) -> ArrayRef {
+        let value_type = match dict.data_type() {
+            DataType::Dictionary(_, value_type) => value_type.as_ref().clone(),
+            other => panic!("expected dictionary input, got {other:?}"),
+        };
+        let flat = cast(&dict, &value_type).expect("cast dictionary to flat");
+
+        let mut dict_args = vec![ColumnarValue::Array(dict)];
+        dict_args.extend_from_slice(rest);
+        let mut flat_args = vec![ColumnarValue::Array(flat)];
+        flat_args.extend_from_slice(rest);
+
+        let dict_result = regexp_replace_func(&dict_args).expect("dictionary path");
+        let flat_result = regexp_replace_func(&flat_args).expect("flat path");
+
+        assert_eq!(dict_result.data_type(), flat_result.data_type());
+        assert_eq!(dict_result.as_ref(), flat_result.as_ref());
+        dict_result
+    }
+
+    fn utf8_scalar(value: &str) -> ColumnarValue {
+        ColumnarValue::Scalar(ScalarValue::from(value))
+    }
+
+    /// Dictionary with null keys, a null value, an unused entry, duplicate
+    /// values and an empty string, checked against the flattened path.
+    fn exhaustive_test_dictionary() -> ArrayRef {
+        let values = StringArray::from(vec![
+            Some("hello world"),  // 0: normal
+            None,                 // 1: null dictionary VALUE
+            Some(""),             // 2: empty string
+            Some("world world"),  // 3: several matches
+            Some("hello world"),  // 4: duplicate of 0
+            Some("unused world"), // 5: never referenced by any key
+        ]);
+        let keys = Int32Array::from(vec![
+            Some(0),
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(4),
+            None, // null KEY
+            Some(0),
+            Some(3),
+        ]);
+        let dict =
+            DictionaryArray::try_new(keys, Arc::new(values)).expect("valid dictionary");
+        Arc::new(dict) as ArrayRef
+    }
+
+    #[test]
+    fn test_dictionary_matches_flat_with_nulls_and_duplicates() {
+        let result = assert_dictionary_matches_flat(
+            exhaustive_test_dictionary(),
+            &[utf8_scalar("world"), utf8_scalar("there")],
+        );
+        let expected = StringArray::from(vec![
+            Some("hello there"),
+            None,
+            Some(""),
+            Some("there world"), // no 'g' flag: only the first match replaced
+            Some("hello there"),
+            None,
+            Some("hello there"),
+            Some("there world"),
+        ]);
+        assert_eq!(result.as_ref(), &expected);
+    }
+
+    #[test]
+    fn test_dictionary_matches_flat_global_flag() {
+        let result = assert_dictionary_matches_flat(
+            exhaustive_test_dictionary(),
+            &[utf8_scalar("world"), utf8_scalar("there"), utf8_scalar("g")],
+        );
+        let expected = StringArray::from(vec![
+            Some("hello there"),
+            None,
+            Some(""),
+            Some("there there"),
+            Some("hello there"),
+            None,
+            Some("hello there"),
+            Some("there there"),
+        ]);
+        assert_eq!(result.as_ref(), &expected);
+    }
+
+    #[test]
+    fn test_dictionary_matches_flat_capture_groups() {
+        // POSIX style capture group references, with and without the global
+        // flag, plus the anchored extraction shape that has its own fast path.
+        let dict = exhaustive_test_dictionary();
+        assert_dictionary_matches_flat(
+            Arc::clone(&dict),
+            &[utf8_scalar(r"(\w+) (\w+)"), utf8_scalar(r"\2 \1")],
+        );
+        assert_dictionary_matches_flat(
+            Arc::clone(&dict),
+            &[
+                utf8_scalar(r"(\w+) (\w+)"),
+                utf8_scalar(r"\2 \1"),
+                utf8_scalar("g"),
+            ],
+        );
+
+        let urls = StringArray::from(vec![
+            Some("http://example.com/some/path"),
+            Some("https://www.other.org/x"),
+            None,
+            Some("not a url"),
+            Some(""),
+        ]);
+        let keys = Int32Array::from(vec![
+            Some(0),
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(4),
+            None,
+            Some(1),
+        ]);
+        let url_dict = Arc::new(
+            DictionaryArray::try_new(keys, Arc::new(urls)).expect("valid dictionary"),
+        ) as ArrayRef;
+        assert_dictionary_matches_flat(
+            url_dict,
+            &[
+                utf8_scalar(r"^https?://(?:www\.)?([^/]+)/.*$"),
+                utf8_scalar(r"\1"),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_dictionary_matches_flat_multi_batch() {
+        // Two batches with different dictionaries for the same expression:
+        // each invocation must be self-consistent with its own dictionary.
+        let rest = [utf8_scalar("a+"), utf8_scalar("_"), utf8_scalar("g")];
+
+        let first = Arc::new(
+            DictionaryArray::try_new(
+                Int32Array::from(vec![Some(1), Some(0), None]),
+                Arc::new(StringArray::from(vec![Some("aaa"), Some("bab")])) as ArrayRef,
+            )
+            .expect("valid dictionary"),
+        ) as ArrayRef;
+        assert_dictionary_matches_flat(first, &rest);
+
+        let second = Arc::new(
+            DictionaryArray::try_new(
+                Int32Array::from(vec![Some(0), Some(0), Some(1)]),
+                Arc::new(StringArray::from(vec![Some("xyz"), Some("a a a")])) as ArrayRef,
+            )
+            .expect("valid dictionary"),
+        ) as ArrayRef;
+        assert_dictionary_matches_flat(second, &rest);
+    }
+
+    #[test]
+    fn test_dictionary_matches_flat_all_key_types() {
+        macro_rules! check_key_type {
+            ($KEY_ARRAY:ty) => {{
+                let keys = <$KEY_ARRAY>::from(vec![Some(0), Some(1), None, Some(0)]);
+                let values = StringArray::from(vec![Some("foobar"), None]);
+                let dict = Arc::new(
+                    DictionaryArray::try_new(keys, Arc::new(values))
+                        .expect("valid dictionary"),
+                ) as ArrayRef;
+                let result = assert_dictionary_matches_flat(
+                    dict,
+                    &[utf8_scalar("o+"), utf8_scalar("0")],
+                );
+                let expected =
+                    StringArray::from(vec![Some("f0bar"), None, None, Some("f0bar")]);
+                assert_eq!(result.as_ref(), &expected);
+            }};
+        }
+        check_key_type!(PrimitiveArray<Int8Type>);
+        check_key_type!(PrimitiveArray<Int16Type>);
+        check_key_type!(PrimitiveArray<Int32Type>);
+        check_key_type!(PrimitiveArray<Int64Type>);
+        check_key_type!(PrimitiveArray<UInt8Type>);
+        check_key_type!(PrimitiveArray<UInt16Type>);
+        check_key_type!(PrimitiveArray<UInt32Type>);
+        check_key_type!(PrimitiveArray<UInt64Type>);
+    }
+
+    #[test]
+    fn test_dictionary_matches_flat_large_utf8_values() {
+        let values = LargeStringArray::from(vec![Some("aaa"), None, Some("")]);
+        let keys = Int32Array::from(vec![Some(0), Some(1), Some(2), None, Some(0)]);
+        let dict = Arc::new(
+            DictionaryArray::try_new(keys, Arc::new(values)).expect("valid dictionary"),
+        ) as ArrayRef;
+        let result = assert_dictionary_matches_flat(
+            dict,
+            &[
+                ColumnarValue::Scalar(ScalarValue::LargeUtf8(Some("a".to_string()))),
+                ColumnarValue::Scalar(ScalarValue::LargeUtf8(Some("b".to_string()))),
+                ColumnarValue::Scalar(ScalarValue::LargeUtf8(Some("g".to_string()))),
+            ],
+        );
+        assert_eq!(result.data_type(), &DataType::LargeUtf8);
+        let expected =
+            LargeStringArray::from(vec![Some("bbb"), None, Some(""), None, Some("bbb")]);
+        assert_eq!(result.as_ref(), &expected);
+    }
+
+    #[test]
+    fn test_dictionary_matches_flat_null_pattern() {
+        let result = assert_dictionary_matches_flat(
+            exhaustive_test_dictionary(),
+            &[
+                ColumnarValue::Scalar(ScalarValue::Utf8(None)),
+                utf8_scalar("x"),
+            ],
+        );
+        assert_eq!(result.null_count(), result.len());
+    }
+
+    #[test]
+    fn test_dictionary_matches_flat_empty_input() {
+        let dict = Arc::new(
+            DictionaryArray::try_new(
+                Int32Array::from(Vec::<Option<i32>>::new()),
+                Arc::new(StringArray::from(Vec::<Option<&str>>::new())) as ArrayRef,
+            )
+            .expect("valid dictionary"),
+        ) as ArrayRef;
+        let result =
+            assert_dictionary_matches_flat(dict, &[utf8_scalar("a"), utf8_scalar("b")]);
+        assert_eq!(result.len(), 0);
+    }
+
+    #[test]
+    fn test_dictionary_per_row_pattern_falls_back_to_flat() {
+        // Pattern varies per row, so the once-per-distinct-value path does
+        // not apply; the dictionary must be flattened and produce the same
+        // rows as the plain string path.
+        let dict = Arc::new(
+            DictionaryArray::try_new(
+                Int32Array::from(vec![Some(0), Some(1), None, Some(0)]),
+                Arc::new(StringArray::from(vec![Some("abab"), Some("cdcd")])) as ArrayRef,
+            )
+            .expect("valid dictionary"),
+        ) as ArrayRef;
+        let patterns = Arc::new(StringArray::from(vec!["a", "c", "x", "b"])) as ArrayRef;
+        let replacements =
+            Arc::new(StringArray::from(vec!["1", "2", "3", "4"])) as ArrayRef;
+        assert_dictionary_matches_flat(
+            dict,
+            &[
+                ColumnarValue::Array(patterns),
+                ColumnarValue::Array(replacements),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_dictionary_scalar_input() {
+        let scalar = ScalarValue::Dictionary(
+            Box::new(DataType::Int32),
+            Box::new(ScalarValue::from("foobar")),
+        );
+        let result = regexp_replace_func(&[
+            ColumnarValue::Scalar(scalar),
+            utf8_scalar("o+"),
+            utf8_scalar("0"),
+        ])
+        .expect("scalar dictionary input");
+        let expected = StringArray::from(vec![Some("f0bar")]);
+        assert_eq!(result.as_ref(), &expected);
+    }
+
+    #[test]
+    fn test_coerce_types_preserves_string_dictionary() {
+        let func = RegexpReplaceFunc::new();
+        for key in [DataType::Int32, DataType::UInt16] {
+            for value in [DataType::Utf8, DataType::LargeUtf8] {
+                let dict =
+                    DataType::Dictionary(Box::new(key.clone()), Box::new(value.clone()));
+                let coerced = func
+                    .coerce_types(&[dict.clone(), DataType::Utf8, DataType::Utf8View])
+                    .expect("coercion should succeed");
+                assert_eq!(coerced, vec![dict, value.clone(), value.clone()]);
+            }
+        }
+    }
+
+    #[test]
+    fn test_coerce_types_uniform_string_behavior() {
+        let func = RegexpReplaceFunc::new();
+        // Arguments already agreeing on one string type stay unchanged.
+        let coerced = func
+            .coerce_types(&[DataType::Utf8, DataType::Utf8, DataType::Utf8])
+            .expect("coercion should succeed");
+        assert_eq!(coerced, vec![DataType::Utf8; 3]);
+        // Mixed string types coerce to Utf8View.
+        let coerced = func
+            .coerce_types(&[DataType::Utf8View, DataType::Utf8, DataType::LargeUtf8])
+            .expect("coercion should succeed");
+        assert_eq!(coerced, vec![DataType::Utf8View; 3]);
+        // Non-string arguments coerce to LargeUtf8, like the previous signature.
+        let coerced = func
+            .coerce_types(&[DataType::Binary, DataType::Utf8, DataType::Utf8])
+            .expect("coercion should succeed");
+        assert_eq!(coerced, vec![DataType::LargeUtf8; 3]);
+        // Wrong argument counts are rejected.
+        assert!(
+            func.coerce_types(&[DataType::Utf8, DataType::Utf8])
+                .is_err()
+        );
+        assert!(func.coerce_types(&vec![DataType::Utf8; 5]).is_err());
+    }
 
     #[test]
     fn test_regex_replace_posix_groups() {

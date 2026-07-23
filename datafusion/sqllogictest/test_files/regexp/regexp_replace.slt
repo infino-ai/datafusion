@@ -254,3 +254,74 @@ not-a-url true
 # cleanup
 statement ok
 DROP TABLE regexp_replace_optimized_cases;
+
+# dictionary encoded string column: the replacement runs once per distinct
+# value, and results must match the plain string column row for row
+statement ok
+CREATE TABLE t_dict AS
+SELECT arrow_cast(str, 'Dictionary(Int32, Utf8)') as str_dict, str
+FROM (VALUES
+    ('hello world'),
+    ('hello world'),
+    (NULL),
+    (''),
+    ('world world'),
+    ('foobarbaz')
+) v(str);
+
+# no cast is inserted around the dictionary column: the function accepts it as is
+query TT
+EXPLAIN SELECT regexp_replace(str_dict, 'world', 'there') FROM t_dict;
+----
+logical_plan
+01)Projection: regexp_replace(t_dict.str_dict, Utf8("world"), Utf8("there"))
+02)--TableScan: t_dict projection=[str_dict]
+physical_plan
+01)ProjectionExec: expr=[regexp_replace(str_dict@0, world, there) as regexp_replace(t_dict.str_dict,Utf8("world"),Utf8("there"))]
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+query TB
+SELECT str,
+       regexp_replace(str_dict, 'o', 'X', 'g') IS NOT DISTINCT FROM regexp_replace(str, 'o', 'X', 'g')
+FROM t_dict;
+----
+hello world true
+hello world true
+NULL true
+(empty) true
+world world true
+foobarbaz true
+
+query T
+SELECT regexp_replace(str_dict, 'b(..)', 'X\1Y', 'g') FROM t_dict;
+----
+hello world
+hello world
+NULL
+(empty)
+world world
+fooXarYXazY
+
+query T
+SELECT regexp_replace(str_dict, '^(\w+) .*$', '\1') FROM t_dict;
+----
+hello
+hello
+NULL
+(empty)
+world
+foobarbaz
+
+# per-row pattern next to a dictionary input falls back to the row path
+query T
+SELECT regexp_replace(str_dict, str, 'X') FROM t_dict;
+----
+X
+X
+NULL
+X
+X
+X
+
+statement ok
+DROP TABLE t_dict;
