@@ -287,7 +287,18 @@ pub(crate) struct FinalHashAggregateStream {
     /// Memory reservation for group keys and accumulators.
     reservation: MemoryReservation,
 
-    /// Buffered final-partitioned runs replayed one aggregate partition at a time.
+    /// Whether this stream may buffer final-partitioned runs at all
+    /// (FinalPartitioned mode). Buffering only engages when the first
+    /// input batch actually carries run metadata; untagged inputs run
+    /// the direct single-table path.
+    may_use_partition_runs: bool,
+
+    /// Buffered final-partitioned runs replayed one aggregate partition at a
+    /// time. `None` until the first tagged batch arrives (see
+    /// [`Self::may_use_partition_runs`]); streams whose input is untagged
+    /// never engage buffering, and run tags seen after direct accumulation
+    /// has begun are ignored (the tags are an optimization hint, not a
+    /// correctness requirement).
     partition_run_state: Option<FinalPartitionRunState>,
 
     /// Empty hash table prepared for the next partition run replay. Created
@@ -869,7 +880,8 @@ impl FinalHashAggregateStream {
             input,
             baseline_metrics,
             reservation,
-            partition_run_state: uses_partition_runs.then(FinalPartitionRunState::new),
+            may_use_partition_runs: uses_partition_runs,
+            partition_run_state: None,
             next_run_hash_table: None,
             group_values_soft_limit: agg.limit_options().map(|config| config.limit()),
             state: Some(FinalHashAggregateState::ReadingInput { hash_table }),
@@ -1124,17 +1136,23 @@ impl FinalHashAggregateStream {
                 let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
                 let timer = elapsed_compute.timer();
 
-                if self.should_buffer_partition_runs() {
-                    if original_state.hash_table().building_group_count() != 0 {
-                        timer.done();
-                        return ControlFlow::Break((
-                            Poll::Ready(Some(internal_err!(
-                                "cannot switch final partitioned aggregation to buffered runs after groups have already been accumulated"
-                            ))),
-                            original_state,
-                        ));
-                    }
+                // Engage run buffering only when the very first batch carries
+                // run metadata. Untagged first batch => the direct single-table
+                // path for the whole stream; tags on later batches are ignored
+                // (they are an optimization hint from the repartition, never a
+                // correctness requirement).
+                if self.may_use_partition_runs
+                    && self.partition_run_state.is_none()
+                    && original_state.hash_table().building_group_count() == 0
+                    && relative_partition(batch.schema_ref())
+                        .ok()
+                        .flatten()
+                        .is_some()
+                {
+                    self.partition_run_state = Some(FinalPartitionRunState::new());
+                }
 
+                if self.should_buffer_partition_runs() {
                     match self.stage_partition_runs(&batch) {
                         Ok(Some(batch_memory)) => {
                             let result = self.reserve_staged_partition_runs(
